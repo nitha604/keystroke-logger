@@ -9,23 +9,26 @@
 <title>Keystroke Logger Test</title>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 0 16px 24px; }
-  .status { position: sticky; top: 0; background: #fff; padding: 10px 0; border-bottom: 1px solid #ddd; z-index: 5; }
-  .tiles { display: flex; gap: 8px; }
-  .tile { flex: 1; background: #f4f4f4; border-radius: 8px; padding: 8px; text-align: center; }
-  .tile b { display: block; font-size: 28px; line-height: 1.1; }
+  .status { position: sticky; top: 0; background: #fff; padding: 8px 0; border-bottom: 1px solid #ddd; z-index: 5; }
+  .tiles { display: flex; gap: 8px; margin-bottom: 6px; }
+  .tile { flex: 1; background: #f4f4f4; border-radius: 8px; padding: 6px; text-align: center; }
+  .tile b { display: block; font-size: 24px; line-height: 1.1; }
   .tile span { font-size: 11px; color: #444; word-break: break-word; }
-  #warn { margin-top: 8px; padding: 8px; border-radius: 6px; font-size: 13px; display: none; }
+  #warn { padding: 8px; border-radius: 6px; font-size: 13px; display: none; }
   #warn.bad { display: block; background: #fde8e8; color: #7a1212; }
   #warn.part { display: block; background: #fff4d6; color: #6b4b00; }
+  #warn.info { display: block; background: #e6f1ff; color: #0b3d7a; }
   label { display: block; font-size: 13px; margin: 10px 0 4px; }
-  input, select { font-size: 16px; padding: 6px; box-sizing: border-box; }
+  input[type=text], select { font-size: 16px; padding: 6px; box-sizing: border-box; }
   #pid { width: 160px; }
   textarea { width: 100%; height: 120px; font-size: 16px; padding: 8px; box-sizing: border-box; }
   button { font-size: 15px; padding: 8px 14px; margin: 8px 8px 0 0; }
-  pre { background: #f4f4f4; padding: 10px; overflow: auto; max-height: 280px; font-size: 12px; }
+  button.on { background: #1a73e8; color: #fff; }
+  pre { background: #f4f4f4; padding: 10px; overflow: auto; max-height: 260px; font-size: 12px; }
   h2 { margin: 18px 0 6px; font-size: 16px; }
   .note { color: #555; font-size: 13px; }
   #msg { font-size: 13px; color: #0a5; min-height: 18px; margin-top: 6px; }
+  .diag { border: 1px solid #ddd; border-radius: 8px; padding: 8px 12px; margin-top: 16px; }
 </style>
 </head>
 <body>
@@ -35,11 +38,15 @@
       <div class="tile"><b id="cUnid">0</b><span>unidentifiedKeyIgnored</span></div>
       <div class="tile"><b id="cComp">0</b><span>compositionIgnored</span></div>
     </div>
+    <div class="tiles" aria-live="polite">
+      <div class="tile"><b id="cMob">0</b><span>mobile input events</span></div>
+      <div class="tile"><b id="cFlag">0</b><span>flagged (suggest / autocorrect / swipe)</span></div>
+    </div>
     <div id="warn" role="status"></div>
   </div>
 
   <h1 style="font-size:20px">Keystroke Logger Test <small id="ver" class="note"></small></h1>
-  <p class="note">Only timing and key category are recorded. The logger never reads the text box content.
+  <p class="note">Only timing and key category are recorded. The logger never stores typed characters or reads the text box content.
   Paste and drag-and-drop are blocked.</p>
 
   <label for="pid">Participant ID (letters, digits, - or _, e.g. P001)</label>
@@ -61,17 +68,35 @@
   <div>
     <button id="resetBtn" type="button">Reset session</button>
     <button id="downloadBtn" type="button">Download JSON</button>
+    <button id="copyBtn" type="button">Copy JSON</button>
   </div>
   <div id="msg" role="status"></div>
 
-  <h2>Features</h2>
+  <div class="diag">
+    <label style="margin-top:0"><input type="checkbox" id="diagOn"> Diagnostic mode (records keydown / keyup / beforeinput / input timestamps; no characters)</label>
+    <div class="note">Set the phase, tap back into the box, then type. Phase label is saved on every row.</div>
+    <div>
+      <button type="button" class="phaseBtn on" data-phase="free">free</button>
+      <button type="button" class="phaseBtn" data-phase="tap">tap (short)</button>
+      <button type="button" class="phaseBtn" data-phase="hold">hold (~1 s)</button>
+    </div>
+    <pre id="diagOut"></pre>
+  </div>
+
+  <h2>Desktop features (key events)</h2>
   <pre id="featuresOut"></pre>
+
+  <h2>Mobile features (input events)</h2>
+  <pre id="mobileOut"></pre>
 
   <h2>Session, interruptions and counters</h2>
   <pre id="metaOut"></pre>
 
-  <h2>Raw events (last 200 shown; download has all)</h2>
+  <h2>Desktop raw events (last 200 shown)</h2>
   <pre id="eventsOut"></pre>
+
+  <h2>Mobile raw events (last 100 shown)</h2>
+  <pre id="mobileEventsOut"></pre>
 
   <script src="logger.js"></script>
   <script>
@@ -83,34 +108,97 @@
 
     function $(id) { return document.getElementById(id); }
 
+    // ---------- diagnostic summary ----------
+    function median(a) {
+      if (!a.length) return null;
+      var s = a.slice().sort(function (x, y) { return x - y; });
+      var m = s.length >> 1;
+      return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+    }
+    function f(x) { return x === null ? '-' : Math.round(x) + ' ms'; }
+
+    function diagSummary(diag) {
+      if (!diag.enabled && !diag.rows.length) return 'Diagnostic mode is off.';
+      var rows = diag.rows, q = [], by = {}, types = {};
+      rows.forEach(function (r) {
+        types[r.type] = (types[r.type] || 0) + 1;
+        if (r.type === 'keydown' && !r.repeat) q.push(r);
+        else if (r.type === 'keyup' && q.length) {
+          var d = q.shift(), ph = d.phase || 'free';
+          by[ph] = by[ph] || { t: [], ts: [] };
+          by[ph].t.push(r.t - d.t);
+          by[ph].ts.push(r.ts - d.ts);
+        }
+      });
+      var out = 'rows: ' + rows.length + '  (' + Object.keys(types).map(function (k) { return k + ' ' + types[k]; }).join(', ') + ')\n\n';
+      out += 'keydown->keyup (hold) per phase, matched in order:\n';
+      Object.keys(by).forEach(function (ph) {
+        var t = by[ph].t, ts = by[ph].ts;
+        out += '  ' + ph + ': n=' + t.length + '  median ' + f(median(t)) +
+               ' (handler time), ' + f(median(ts)) + ' (event time)  range ' +
+               f(Math.min.apply(null, t)) + ' .. ' + f(Math.max.apply(null, t)) + '\n';
+      });
+      var tap = by.tap, hold = by.hold;
+      if (tap && hold && tap.t.length >= 5 && hold.t.length >= 5) {
+        var d1 = median(hold.t) - median(tap.t), d2 = median(hold.ts) - median(tap.ts);
+        out += '\nHint: hold minus tap = ' + Math.round(d1) + ' ms (handler), ' + Math.round(d2) + ' ms (event time). ';
+        out += (d1 > 400 || d2 > 400)
+          ? 'Hold time looks REAL on this keyboard.'
+          : 'Hold time looks NOT real: taps and holds look the same.';
+      } else {
+        out += '\nType 10 short taps in "tap", then 10 ~1 s holds in "hold" (need 5+ each).';
+      }
+      var last = rows.slice(-14);
+      if (last.length) {
+        var base = last[0].t;
+        out += '\n\nLast events (order and timing):\n' + last.map(function (r) {
+          return '  ' + r.type + (r.inputType ? ' [' + r.inputType + ']' : '') +
+                 (r.dataLen !== undefined && r.dataLen !== null ? ' len=' + r.dataLen : '') +
+                 '  +' + Math.round(r.t - base) + ' ms';
+        }).join('\n');
+      }
+      return out;
+    }
+
+    // ---------- render ----------
     function render() {
       pending = false;
       var data = logger.export();
       var c = data.counters, n = data.features.totalKeyPresses;
+      var mf = data.mobile.features;
       $('cEvents').textContent = n;
       $('cUnid').textContent = c.unidentifiedKeyIgnored;
       $('cComp').textContent = c.compositionIgnored;
+      $('cMob').textContent = mf.totalInputEvents;
+      $('cFlag').textContent = mf.flaggedEvents;
 
       var ignored = c.unidentifiedKeyIgnored + c.compositionIgnored;
       var warn = $('warn');
-      if (ignored > 0 && n === 0) {
+      var mobile = data.session.deviceType === 'mobile';
+      if (mobile && mf.totalInputEvents > 0 && n === 0) {
+        warn.className = 'info';
+        warn.textContent = 'Key events are not usable here; using input-event timing instead (no hold time).';
+      } else if (ignored > 0 && n === 0 && mf.totalInputEvents === 0) {
         warn.className = 'bad';
-        warn.textContent = "This keyboard isn't sending usable key events (no press/release timing captured).";
+        warn.textContent = "This keyboard isn't sending usable key events or input events.";
       } else if (ignored > 0) {
         warn.className = 'part';
-        warn.textContent = 'Some keys were ignored: this keyboard gives only partial timing data.';
+        warn.textContent = 'Some keys were ignored: this keyboard gives only partial key timing.';
       } else {
         warn.className = '';
         warn.textContent = '';
       }
 
       // lock participant ID once typing has started
-      pidEl.disabled = n > 0;
+      pidEl.disabled = (n + mf.totalInputEvents) > 0;
 
       $('featuresOut').textContent = JSON.stringify(data.features, null, 2);
+      $('mobileOut').textContent = JSON.stringify(mf, null, 2);
       $('metaOut').textContent = JSON.stringify(
         { session: data.session, interruptions: data.interruptions, counters: data.counters }, null, 2);
       $('eventsOut').textContent = JSON.stringify(data.events.slice(-200), null, 2);
+      $('mobileEventsOut').textContent = JSON.stringify(data.mobile.events.slice(-100), null, 2);
+      $('diagOut').textContent = diagSummary(data.diagnostic);
     }
 
     var logger = new KeystrokeLogger(box, {
@@ -122,35 +210,52 @@
 
     $('ver').textContent = 'v' + KeystrokeLogger.VERSION;
 
-    // ---- session metadata ----
+    // ---------- session metadata ----------
     function applyPid() {
       var raw = pidEl.value;
       var ok = KeystrokeLogger.sanitizeParticipantId(raw);
       logger.setMeta({ participantId: ok });
-      $('pidHint').textContent = raw.trim() === '' ? 'not set' : (ok ? 'ok' : 'invalid characters');
+      $('pidHint').textContent = raw.trim() === '' ? 'not set' : (ok ? 'File will use: ' + ok : 'invalid characters');
     }
     function applyDevice() {
       var v = devEl.value === 'auto' ? detected : devEl.value;
       logger.setMeta({ deviceType: v });
       $('devHint').textContent = 'using: ' + v + ' (detected: ' + detected + ')';
     }
-    pidEl.addEventListener('input', applyPid);
+    ['input', 'change', 'blur'].forEach(function (ev) { pidEl.addEventListener(ev, applyPid); });
     devEl.addEventListener('change', applyDevice);
     applyPid();
     applyDevice();
 
+    // ---------- diagnostic controls ----------
+    $('diagOn').addEventListener('change', function () { logger.setDiagnostic($('diagOn').checked); });
+    Array.prototype.forEach.call(document.querySelectorAll('.phaseBtn'), function (b) {
+      b.addEventListener('click', function () {
+        logger.setPhase(b.getAttribute('data-phase'));
+        Array.prototype.forEach.call(document.querySelectorAll('.phaseBtn'), function (x) {
+          x.className = 'phaseBtn' + (x === b ? ' on' : '');
+        });
+      });
+    });
+
     // keep focus in the textbox when tapping buttons, so it is not logged as an interruption
-    ['resetBtn', 'downloadBtn'].forEach(function (id) {
+    ['resetBtn', 'downloadBtn', 'copyBtn'].forEach(function (id) {
       $(id).addEventListener('mousedown', function (e) { e.preventDefault(); });
     });
 
     $('resetBtn').addEventListener('click', function () {
       box.value = '';
-      logger.reset();          // participant ID and device type are kept
+      logger.reset();          // participant ID, device type, diagnostic setting and phase are kept
       $('msg').textContent = '';
     });
 
-    // ---- download (share sheet first on mobile, then normal download link) ----
+    // ---------- download / copy ----------
+    function currentExport() {
+      applyPid();              // re-read the ID field right now, so the file always uses what is on screen
+      var data = logger.export();
+      return { data: data, text: JSON.stringify(data, null, 2) };
+    }
+
     function fileName(data) {
       var id = data.session.participantId || 'noid';
       return 'keystroke_' + id + '_' + Date.now() + '.json';
@@ -173,46 +278,68 @@
       }, 60000);
     }
 
-    async function downloadJson() {
-      var data = logger.export();
-      var text = JSON.stringify(data, null, 2);
-      var name = fileName(data);
-      var msg = $('msg');
+    function say(text, color) { $('msg').style.color = color || '#0a5'; $('msg').textContent = text; }
 
-      if (!data.session.participantId) {
-        msg.style.color = '#b45309';
-        msg.textContent = 'Note: no valid participant ID set; file will say "noid".';
-      } else {
-        msg.style.color = '#0a5';
-        msg.textContent = '';
-      }
+    async function downloadJson() {
+      var ex = currentExport(), data = ex.data, text = ex.text, name = fileName(data);
+      var idNote = data.session.participantId ? '' : ' (no valid participant ID set: file says "noid")';
 
       var mobile = data.session.deviceType === 'mobile';
-      if (mobile && navigator.canShare && typeof File === 'function' && navigator.share) {
+      if (mobile && navigator.share && navigator.canShare && typeof File === 'function') {
         try {
+          // files only: no title/text, so apps cannot keep just the filename as text
           var file = new File([text], name, { type: 'application/json' });
           if (navigator.canShare({ files: [file] })) {
-            await navigator.share({ files: [file], title: name });
-            msg.style.color = '#0a5';
-            msg.textContent = 'Shared: ' + name;
+            await navigator.share({ files: [file] });
+            say('Shared ' + name + idNote);
             return;
           }
         } catch (err) {
-          if (err && err.name === 'AbortError') { msg.textContent = 'Share cancelled.'; return; }
-          // any other error: fall through to normal download
+          if (err && err.name === 'AbortError') { say('Share cancelled.', '#b45309'); return; }
+          // any other error: fall through to a normal download
         }
       }
-
       try {
         anchorDownload(text, name);
-        msg.style.color = '#0a5';
-        msg.textContent = 'Download started: ' + name + ' (on iPhone: Files > Downloads).';
+        say('Download started: ' + name + idNote + '. On iPhone: Files > Downloads. If missing, use Copy JSON.');
       } catch (err) {
-        msg.style.color = '#b00020';
-        msg.textContent = 'Download failed in this browser.';
+        say('Download failed in this browser. Use Copy JSON.', '#b00020');
       }
     }
+
+    function legacyCopy(text) {
+      var ta = document.createElement('textarea');   // not the logged box, so nothing is recorded
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      document.body.removeChild(ta);
+      return ok;
+    }
+
+    async function copyJson() {
+      var ex = currentExport();
+      var idNote = ex.data.session.participantId ? '' : ' (no valid participant ID set)';
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(ex.text);
+          say('JSON copied (' + ex.text.length + ' characters). Paste it into Notes or a chat.' + idNote);
+          return;
+        }
+      } catch (err) { /* fall through */ }
+      if (legacyCopy(ex.text)) say('JSON copied (' + ex.text.length + ' characters).' + idNote);
+      else say('Copy failed in this browser.', '#b00020');
+    }
+
     $('downloadBtn').addEventListener('click', downloadJson);
+    $('copyBtn').addEventListener('click', copyJson);
   </script>
 </body>
 </html>
