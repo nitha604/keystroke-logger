@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- No network access from this page (loosen connect-src when Firebase is added) -->
+<meta http-equiv="Content-Security-Policy" content="connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Keystroke Logger Test</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 0 16px 24px; }
+  .status { position: sticky; top: 0; background: #fff; padding: 10px 0; border-bottom: 1px solid #ddd; z-index: 5; }
+  .tiles { display: flex; gap: 8px; }
+  .tile { flex: 1; background: #f4f4f4; border-radius: 8px; padding: 8px; text-align: center; }
+  .tile b { display: block; font-size: 28px; line-height: 1.1; }
+  .tile span { font-size: 11px; color: #444; word-break: break-word; }
+  #warn { margin-top: 8px; padding: 8px; border-radius: 6px; font-size: 13px; display: none; }
+  #warn.bad { display: block; background: #fde8e8; color: #7a1212; }
+  #warn.part { display: block; background: #fff4d6; color: #6b4b00; }
+  label { display: block; font-size: 13px; margin: 10px 0 4px; }
+  input, select { font-size: 16px; padding: 6px; box-sizing: border-box; }
+  #pid { width: 160px; }
+  textarea { width: 100%; height: 120px; font-size: 16px; padding: 8px; box-sizing: border-box; }
+  button { font-size: 15px; padding: 8px 14px; margin: 8px 8px 0 0; }
+  pre { background: #f4f4f4; padding: 10px; overflow: auto; max-height: 280px; font-size: 12px; }
+  h2 { margin: 18px 0 6px; font-size: 16px; }
+  .note { color: #555; font-size: 13px; }
+  #msg { font-size: 13px; color: #0a5; min-height: 18px; margin-top: 6px; }
+</style>
+</head>
+<body>
+  <div class="status">
+    <div class="tiles" aria-live="polite">
+      <div class="tile"><b id="cEvents">0</b><span>captured events</span></div>
+      <div class="tile"><b id="cUnid">0</b><span>unidentifiedKeyIgnored</span></div>
+      <div class="tile"><b id="cComp">0</b><span>compositionIgnored</span></div>
+    </div>
+    <div id="warn" role="status"></div>
+  </div>
+
+  <h1 style="font-size:20px">Keystroke Logger Test <small id="ver" class="note"></small></h1>
+  <p class="note">Only timing and key category are recorded. The logger never reads the text box content.
+  Paste and drag-and-drop are blocked.</p>
+
+  <label for="pid">Participant ID (letters, digits, - or _, e.g. P001)</label>
+  <input id="pid" type="text" maxlength="32" autocomplete="off" autocapitalize="characters"
+         spellcheck="false" placeholder="P001">
+  <span id="pidHint" class="note"></span>
+
+  <label for="dev">Device type</label>
+  <select id="dev">
+    <option value="auto">auto-detect</option>
+    <option value="desktop">desktop</option>
+    <option value="mobile">mobile</option>
+  </select>
+  <span id="devHint" class="note"></span>
+
+  <label for="box">Type here</label>
+  <textarea id="box" placeholder="Start typing here..."
+            spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+  <div>
+    <button id="resetBtn" type="button">Reset session</button>
+    <button id="downloadBtn" type="button">Download JSON</button>
+  </div>
+  <div id="msg" role="status"></div>
+
+  <h2>Features</h2>
+  <pre id="featuresOut"></pre>
+
+  <h2>Session, interruptions and counters</h2>
+  <pre id="metaOut"></pre>
+
+  <h2>Raw events (last 200 shown; download has all)</h2>
+  <pre id="eventsOut"></pre>
+
+  <script src="logger.js"></script>
+  <script>
+    var box = document.getElementById('box');
+    var pidEl = document.getElementById('pid');
+    var devEl = document.getElementById('dev');
+    var pending = false;
+    var detected = KeystrokeLogger.detectDeviceType(window);
+
+    function $(id) { return document.getElementById(id); }
+
+    function render() {
+      pending = false;
+      var data = logger.export();
+      var c = data.counters, n = data.features.totalKeyPresses;
+      $('cEvents').textContent = n;
+      $('cUnid').textContent = c.unidentifiedKeyIgnored;
+      $('cComp').textContent = c.compositionIgnored;
+
+      var ignored = c.unidentifiedKeyIgnored + c.compositionIgnored;
+      var warn = $('warn');
+      if (ignored > 0 && n === 0) {
+        warn.className = 'bad';
+        warn.textContent = "This keyboard isn't sending usable key events (no press/release timing captured).";
+      } else if (ignored > 0) {
+        warn.className = 'part';
+        warn.textContent = 'Some keys were ignored: this keyboard gives only partial timing data.';
+      } else {
+        warn.className = '';
+        warn.textContent = '';
+      }
+
+      // lock participant ID once typing has started
+      pidEl.disabled = n > 0;
+
+      $('featuresOut').textContent = JSON.stringify(data.features, null, 2);
+      $('metaOut').textContent = JSON.stringify(
+        { session: data.session, interruptions: data.interruptions, counters: data.counters }, null, 2);
+      $('eventsOut').textContent = JSON.stringify(data.events.slice(-200), null, 2);
+    }
+
+    var logger = new KeystrokeLogger(box, {
+      pauseMs: 2000,
+      onUpdate: function () {
+        if (!pending) { pending = true; requestAnimationFrame(render); }
+      }
+    });
+
+    $('ver').textContent = 'v' + KeystrokeLogger.VERSION;
+
+    // ---- session metadata ----
+    function applyPid() {
+      var raw = pidEl.value;
+      var ok = KeystrokeLogger.sanitizeParticipantId(raw);
+      logger.setMeta({ participantId: ok });
+      $('pidHint').textContent = raw.trim() === '' ? 'not set' : (ok ? 'ok' : 'invalid characters');
+    }
+    function applyDevice() {
+      var v = devEl.value === 'auto' ? detected : devEl.value;
+      logger.setMeta({ deviceType: v });
+      $('devHint').textContent = 'using: ' + v + ' (detected: ' + detected + ')';
+    }
+    pidEl.addEventListener('input', applyPid);
+    devEl.addEventListener('change', applyDevice);
+    applyPid();
+    applyDevice();
+
+    // keep focus in the textbox when tapping buttons, so it is not logged as an interruption
+    ['resetBtn', 'downloadBtn'].forEach(function (id) {
+      $(id).addEventListener('mousedown', function (e) { e.preventDefault(); });
+    });
+
+    $('resetBtn').addEventListener('click', function () {
+      box.value = '';
+      logger.reset();          // participant ID and device type are kept
+      $('msg').textContent = '';
+    });
+
+    // ---- download (share sheet first on mobile, then normal download link) ----
+    function fileName(data) {
+      var id = data.session.participantId || 'noid';
+      return 'keystroke_' + id + '_' + Date.now() + '.json';
+    }
+
+    function anchorDownload(text, name) {
+      var blob = new Blob([text], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      // keep the URL alive: revoking immediately can cancel the download on mobile browsers
+      setTimeout(function () {
+        if (a.parentNode) a.parentNode.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 60000);
+    }
+
+    async function downloadJson() {
+      var data = logger.export();
+      var text = JSON.stringify(data, null, 2);
+      var name = fileName(data);
+      var msg = $('msg');
+
+      if (!data.session.participantId) {
+        msg.style.color = '#b45309';
+        msg.textContent = 'Note: no valid participant ID set; file will say "noid".';
+      } else {
+        msg.style.color = '#0a5';
+        msg.textContent = '';
+      }
+
+      var mobile = data.session.deviceType === 'mobile';
+      if (mobile && navigator.canShare && typeof File === 'function' && navigator.share) {
+        try {
+          var file = new File([text], name, { type: 'application/json' });
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: name });
+            msg.style.color = '#0a5';
+            msg.textContent = 'Shared: ' + name;
+            return;
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError') { msg.textContent = 'Share cancelled.'; return; }
+          // any other error: fall through to normal download
+        }
+      }
+
+      try {
+        anchorDownload(text, name);
+        msg.style.color = '#0a5';
+        msg.textContent = 'Download started: ' + name + ' (on iPhone: Files > Downloads).';
+      } catch (err) {
+        msg.style.color = '#b00020';
+        msg.textContent = 'Download failed in this browser.';
+      }
+    }
+    $('downloadBtn').addEventListener('click', downloadJson);
+  </script>
+</body>
+</html>
